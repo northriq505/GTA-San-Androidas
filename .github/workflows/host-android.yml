@@ -17,12 +17,20 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ninja-build
-      - name: Set up Android SDK and NDK 29
-        uses: android-actions/setup-android@v3
       - name: Install NDK 29.0.14206865
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-30"
+          # ubuntu-24.04 runners already ship ANDROID_HOME with cmdline-tools;
+          # the setup-android action is intentionally not used (it tried to
+          # install its default API 35 packages without accepted licences).
+          test -n "$ANDROID_HOME" || { echo "ANDROID_HOME is not set" >&2; exit 1; }
+          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(echo "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | awk '{print $1}')"
+          fi
+          test -x "$SDKMANAGER" || { echo "sdkmanager not found under $ANDROID_HOME/cmdline-tools" >&2; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;29.0.14206865" "platforms;android-30"
           ls "$ANDROID_HOME/ndk/29.0.14206865/build/cmake/android.toolchain.cmake"
       - name: Remill headers only (pinned commit)
         run: |
