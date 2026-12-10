@@ -12,7 +12,8 @@ add_executable(sa-recomp
     lift.cpp
     compile.cpp
 )
-target_link_libraries(sa-recomp PRIVATE sa_recomp_ir remill ma_state_layout MacAndreas::loader MacAndreas::manifest MacAndreas::settings)
+llvm_map_components_to_libnames(MA_LLVM_ALL_LIBS ${LLVM_TARGETS_TO_BUILD})
+target_link_libraries(sa-recomp PRIVATE sa_recomp_ir remill ma_state_layout MacAndreas::loader MacAndreas::manifest MacAndreas::settings ${MA_LLVM_ALL_LIBS})
 target_compile_options(sa-recomp PRIVATE -Wno-unused-parameter -Wno-pedantic)
 target_compile_definitions(sa-recomp PRIVATE
     MA_GUEST_INTRINSICS_BC="${MA_GUEST_INTRINSICS_BC}")
