@@ -11,8 +11,6 @@ permissions:
 jobs:
   host:
     runs-on: ubuntu-24.04
-    env:
-      ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
     steps:
       - uses: actions/checkout@v5
       - name: Install build tools
@@ -43,9 +41,12 @@ jobs:
           test "$(stat -c %s mods/silentpatch/lunar64.png)" = "1253"
           head -c 8 mods/silentpatch/lunar64.png | od -An -tx1
       - name: Build Android deps (libogg/libvorbis)
-        run: tools/android/build-deps.sh --api 30
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.14206865"
+          tools/android/build-deps.sh --api 30
       - name: Configure host (android-arm64)
         run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/29.0.14206865"
           export ANDROID_NDK_SYSROOT="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           cmake --preset android-arm64 -DMACANDREAS_REMILL_PREFIX="$PWD/.cache/remill" -DMA_ANDROID_ANGLE_DIR=
       - name: Build libma_host.so
