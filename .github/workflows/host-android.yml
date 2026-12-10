@@ -1,0 +1,66 @@
+name: Host Android (libma_host.so)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/host-android]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+      - name: Set up Android SDK and NDK 29
+        uses: android-actions/setup-android@v3
+      - name: Install NDK 29.0.14206865
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-30"
+          ls "$ANDROID_HOME/ndk/29.0.14206865/build/cmake/android.toolchain.cmake"
+      - name: Remill headers only (pinned commit)
+        run: |
+          rm -rf /tmp/remill-src
+          git init -q /tmp/remill-src
+          git -C /tmp/remill-src remote add origin https://github.com/lifting-bits/remill.git
+          git -C /tmp/remill-src fetch -q --depth 1 origin 66c488c9911fd9b368e4d0c9647d74239f8bba8b
+          git -C /tmp/remill-src checkout -q FETCH_HEAD
+          mkdir -p .cache/remill/install/include
+          cp -r /tmp/remill-src/include/remill .cache/remill/install/include/
+          test -f .cache/remill/install/include/remill/Arch/X86/Runtime/State.h
+      - name: Fetch lunar64.png from upstream (pinned commit)
+        run: |
+          mkdir -p mods/silentpatch
+          curl -fsSL -o mods/silentpatch/lunar64.png https://raw.githubusercontent.com/JesusOkay/GTA-San-Androidas/f921d828f606e1c4272fda7e29112abc30405dca/mods/silentpatch/lunar64.png
+          test "$(stat -c %s mods/silentpatch/lunar64.png)" = "1253"
+          head -c 8 mods/silentpatch/lunar64.png | od -An -tx1
+      - name: Build Android deps (libogg/libvorbis)
+        run: tools/android/build-deps.sh --api 30
+      - name: Configure host (android-arm64)
+        run: |
+          export ANDROID_NDK_SYSROOT="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          cmake --preset android-arm64 -DMACANDREAS_REMILL_PREFIX="$PWD/.cache/remill" -DMA_ANDROID_ANGLE_DIR=
+      - name: Build libma_host.so
+        run: cmake --build --preset android-arm64 --target ma_host --parallel 4
+      - name: Verify artifact
+        run: |
+          ls -l build/android-arm64/host/libma_host.so
+          file build/android-arm64/host/libma_host.so
+          readelf -h build/android-arm64/host/libma_host.so | grep -i aarch64
+          (cd build/android-arm64/host && sha256sum libma_host.so > libma_host.sha256 && cat libma_host.sha256)
+      - name: Upload libma_host.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: libma_host-so
+          path: |
+            build/android-arm64/host/libma_host.so
+            build/android-arm64/host/libma_host.sha256
+          if-no-files-found: error
