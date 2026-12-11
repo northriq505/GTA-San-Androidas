@@ -58,7 +58,7 @@ if(ANDROID)
     OUTPUT ${_ma_shaderc_outputs}
     COMMAND "${MA_NDK_BUILD_PROGRAM}" NDK_PROJECT_PATH=${_ma_shaderc_dir}
             NDK_APPLICATION_MK=${_ma_shaderc_dir}/jni/Application.mk
-            APP_BUILD_SCRIPT=${_ma_shaderc_dir}/jni/Android.mk -j
+            APP_BUILD_SCRIPT=${_ma_shaderc_dir}/jni/Android.mk -j2
     WORKING_DIRECTORY "${_ma_shaderc_dir}"
     COMMENT "ndk-build shaderc (${ANDROID_ABI})"
     VERBATIM)

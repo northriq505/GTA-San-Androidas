@@ -1,3 +1,4 @@
+#include "native/cleo.hpp"
 #include "native/graphics.hpp"
 #include "platform/energy.hpp"
 #include "natives.hpp"
@@ -1245,6 +1246,11 @@ uint32_t frame_pacing(GuestState& s, uint32_t) {
 #ifdef __ANDROID__
     energy::begin_frame();  // the frame's CPU work starts after the limiter wait
 #endif
+    // CLEO Tahap 1: run .cs script threads once per in-game frame.
+    // frame_pacing already returned kSkipFrame above while !RwInitialised,
+    // so the game state exists here. Never throws: a bad script terminates
+    // its own thread, it cannot take the game down with it.
+    cleo_frame_tick(s);
     return kRenderFrame;
 }
 
@@ -1254,16 +1260,22 @@ std::mutex& cdstream_lock() {
 }
 
 uint32_t cdstream_sync(GuestState& s, uint32_t) {
-    static std::atomic<bool> waited = false;
+    // TEMP DIAGNOSTIC (cdstream stall investigation): log every wait with the
+    // channel state, so a lost completion can be matched against thread_done.
+    static std::atomic<uint32_t> wait_count{0};
     uint32_t stream = esi(s);
     SavedRegs saved(s);
     std::unique_lock guard(cdstream_lock());
-    if (mem::read<uint32_t>(stream + 0x04) != 0) {
+    uint32_t nsec = mem::read<uint32_t>(stream + 0x04);
+    if (nsec != 0) {
+        uint32_t sem = mem::read<uint32_t>(stream + 0x14);
+        uint32_t sector = mem::read<uint32_t>(stream + 0x00);
+        uint32_t n = wait_count.fetch_add(1) + 1;
         mem::write<uint8_t>(stream + 0x0d, 1);
         guard.unlock();
-        log_once(waited, "cdstream: sync waits under the channel lock");
-        guest_call<Conv::stdcall, uint32_t>(s, mem::read<uint32_t>(kWaitForSingleObjectIat), mem::read<uint32_t>(stream + 0x14),
-                                            0xffffffffu);
+        std::fprintf(stderr, "[SP] cdstream sync #%u: ch=0x%08x nsec=%u sector=%u sem=0x%08x (wait)\n", n, stream, nsec, sector, sem);
+        guest_call<Conv::stdcall, uint32_t>(s, mem::read<uint32_t>(kWaitForSingleObjectIat), sem, 0xffffffffu);
+        std::fprintf(stderr, "[SP] cdstream sync #%u: ch=0x%08x woke\n", n, stream);
         guard.lock();
     }
     mem::write<uint8_t>(stream + 0x0e, 0);
@@ -1272,16 +1284,76 @@ uint32_t cdstream_sync(GuestState& s, uint32_t) {
 }
 
 uint32_t cdstream_thread_done(GuestState& s, uint32_t) {
+    // TEMP DIAGNOSTIC (cdstream stall investigation): log every completion.
+    // Also TEMP FIX ATTEMPT: clear stream+0x10 as well as nSectorsToRead and
+    // +0x0e. CdStreamGetStatus only returns 0 ("loaded") when +0x0e==0 AND
+    // nSectorsToRead==0 AND +0x10==0; the loop leaves +0x10 set after a read,
+    // so the game may never observe "loaded" and re-requests the same read
+    // forever (10M completions of the same channel observed). The +0x0e/+0x10
+    // values are logged before the writes to confirm the field semantics.
+    static std::atomic<uint32_t> done_count{0};
     uint32_t stream = esi(s);
     SavedRegs saved(s);
     std::lock_guard guard(cdstream_lock());
+    uint32_t nsec = mem::read<uint32_t>(stream + 0x04);
+    uint8_t locked = mem::read<uint8_t>(stream + 0x0d);
+    uint8_t flag0e = mem::read<uint8_t>(stream + 0x0e);
+    uint32_t field10 = mem::read<uint32_t>(stream + 0x10);
+    uint32_t sem = mem::read<uint32_t>(stream + 0x14);
+    uint32_t sector = mem::read<uint32_t>(stream + 0x00);
+    uint32_t handle = mem::read<uint32_t>(stream + 0x18);
+    uint32_t ovloff = mem::read<uint32_t>(stream + 0x24);
+    uint32_t n = done_count.fetch_add(1) + 1;
     mem::write<uint32_t>(stream + 0x04, 0);
-    if (mem::read<uint8_t>(stream + 0x0d) != 0) {
-        guest_call<Conv::stdcall, uint32_t>(s, mem::read<uint32_t>(kReleaseSemaphoreIat), mem::read<uint32_t>(stream + 0x14), 1u,
-                                            0u);
+    std::fprintf(stderr, "[SP] cdstream done #%u: ch=0x%08x nsec=%u locked=%u f0e=%u f10=%u sem=0x%08x sector=%u handle=0x%08x ovloff=%u%s\n", n, stream, nsec, locked,
+                 flag0e, field10, sem, sector, handle, ovloff, locked ? " (release)" : "");
+    if (locked != 0) {
+        guest_call<Conv::stdcall, uint32_t>(s, mem::read<uint32_t>(kReleaseSemaphoreIat), sem, 1u, 0u);
     }
     mem::write<uint8_t>(stream + 0x0e, 0);
+    // FIX #1b REVERTED (diag6): the +0x10 clear that broke the livelock is
+    // removed; the CdStreamGetStatus hook below is now the only mechanism
+    // that lets the game observe "loaded" despite a failed read (+0x10=254).
+    // This keeps CdStreamSync's return value (stream+0x10) at its original
+    // value and makes the hook experiment clean. The underlying read failure
+    // (if any) is still logged by the host ReadFile diagnostic.
     return 0x00406681;
+}
+
+uint32_t cdstream_get_status(uint32_t index) {
+    // TEMP FIX (diag6): func_replace for CdStreamGetStatus (0x01563850).
+    // Replicates the original (channel = *(0x8E3FFC) + index*48; +0x0e!=0 ->
+    // 255; nSectorsToRead!=0 -> 250) but IGNORES channel+0x10. The original
+    // returns +0x10's value (254) when the stream thread's ReadFile failed,
+    // so the game re-requests that read forever (livelock). Returning 0 when
+    // nSectorsToRead==0 lets the game proceed; a failed read's data is still
+    // missing, and the failure itself is logged by the host ReadFile
+    // diagnostic in files.cpp. This is the principled replacement for fix
+    // #1b's +0x10 clear (reverted above).
+    static std::atomic<bool> announced = false;
+    static std::atomic<uint32_t> masked{0};
+    if (!announced.exchange(true)) {
+        std::fprintf(stderr, "[SP] cdstream GetStatus hook active (returns 0 when nsec==0, ignores +0x10)\n");
+    }
+    uint32_t base = mem::read<uint32_t>(0x8E3FFC);
+    if (base == 0) {
+        return 0xFF;
+    }
+    uint32_t ch = base + index * 48;
+    if (mem::read<uint8_t>(ch + 0x0e) != 0) {
+        return 0xFF;
+    }
+    if (mem::read<uint32_t>(ch + 0x04) != 0) {
+        return 0xFA;
+    }
+    uint32_t field10 = mem::read<uint32_t>(ch + 0x10);
+    if (field10 != 0) {
+        uint32_t n = masked.fetch_add(1) + 1;
+        if (n == 1) {
+            std::fprintf(stderr, "[SP] cdstream GetStatus hook: masking f10=%u for channel index=%u ch=0x%08x\n", field10, index, ch);
+        }
+    }
+    return 0;
 }
 
 Memory* ascii_to_gxt_null_check(GuestState& s, uint32_t, Memory* m) {
@@ -4003,6 +4075,7 @@ constexpr NativeSymbol kSymbols[] = {
     {"sp_automobile_ctor_or_train", automobile_ctor_or_train},
     {"sp_timer_ftol", timer_ftol},
     {"sp_zone_locked_or_unlocked", native_trace<Conv::cdecl_, zone_locked_or_unlocked>},
+    {"sp_cdstream_get_status", native_trace<Conv::cdecl_, cdstream_get_status>},
     {"sp_scripts_load_basketball_fix", scripts_load_basketball_fix},
     {"sp_start_mission_script_fixes", start_mission_script_fixes},
     {"sp_corona_flare_scale", corona_flare_scale},

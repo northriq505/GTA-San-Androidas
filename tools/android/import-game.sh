@@ -55,6 +55,21 @@ if [[ "$remote_files" != "$local_files" ]]; then
     echo "file count mismatch: local $local_files device $remote_files" >&2
     exit 1
 fi
+# Per-file size check (added 2026-12-11 after a truncated gta3.img slipped
+# through: exe SHA + file count both passed while models/gta3.img on the
+# phone was only 202,869,760 of 940,064,768 bytes — a tar stream over flaky
+# USB wrote it partially and tar's Unexpected EOF was never checked).
+# Sizes catch any partial write; filenames are compared too.
+echo "== 4b. per-file size check (local vs device)"
+(cd "$GAME_DIR" && find . -type f | sort | while read -r f; do s=$(wc -c < "$f"); echo "$s|$f"; done) > /tmp/sa-import-local-sizes.txt
+"${ADB[@]}" shell run-as "$PKG" sh -c "'cd files/game.partial && find . -type f | sort | while read -r f; do s=\$(wc -c < \"\$f\"); echo \"\$s|\$f\"; done'" | tr -d '\r' > /tmp/sa-import-remote-sizes.txt
+if ! diff -u /tmp/sa-import-local-sizes.txt /tmp/sa-import-remote-sizes.txt > /tmp/sa-import-size-diff.txt; then
+    echo "per-file size mismatch (truncated/corrupt file on device):" >&2
+    grep '^[+-][0-9]' /tmp/sa-import-size-diff.txt | head -20 >&2
+    echo "full diff: /tmp/sa-import-size-diff.txt (local list: /tmp/sa-import-local-sizes.txt)" >&2
+    exit 1
+fi
+echo "size check OK: $local_files files match"
 "${ADB[@]}" shell run-as "$PKG" sh -c "'rm -rf files/game && mv files/game.partial files/game'"
 echo "IMPORT_OK files=$local_files sha256=$local_sha"
 echo "start: ${ADB[*]} shell am start -n $PKG/.GameActivity && ${ADB[*]} logcat -s SanAndroidas:V"

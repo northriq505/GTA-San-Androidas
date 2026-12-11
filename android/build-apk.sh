@@ -113,7 +113,7 @@ echo "LOAD alignment (want >= 0x4000 for 16 KiB installability):"
 "$READELF" -lW "$SO" | grep -E 'LOAD|align' | head -8
 
 echo "== 4. Java + dex"
-javac -source 8 -target 8 -Xlint:-options -bootclasspath "$PLATFORM" -d "$OUT/apk-stage/classes" \
+javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$PLATFORM" -d "$OUT/apk-stage/classes" \
   "$REPO/android/app/src/main/java/com/sanandroidas/game/MainActivity.java" \
   "$REPO/android/app/src/main/java/com/sanandroidas/game/GameActivity.java" \
   "$REPO/android/app/src/main/java/com/sanandroidas/game/DriverManager.java"

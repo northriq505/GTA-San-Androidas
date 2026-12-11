@@ -20,6 +20,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string_view>
 #include <variant>
 
@@ -233,8 +234,25 @@ void ma_host_android_set_focus(int focused) {
 void ma_host_android_key(int32_t keycode, int down, int repeat) {
     std::string_view name = key_name(keycode);
     const ma::host::input::Key* key = name.empty() ? nullptr : ma::host::input::key_for_name(name);
+    // CLEO Tahap 1.1 probe: log once per distinct key the first time it
+    // reaches the host (Java dispatchKeyEvent -> nativeKey). This proves
+    // whether a key (e.g. J/M from a scrcpy --otg HID keyboard) arrives at
+    // all, before the queue / game-thread delivery below.
     if (!key) {
+        static std::set<int32_t> seen_unmapped;
+        if (down && seen_unmapped.insert(keycode).second) {
+            std::fprintf(stderr, "[CLEO-INPUT] key android=%d name=? (unmapped, no vk)\n",
+                         static_cast<int>(keycode));
+        }
         return;
+    }
+    if (down && !repeat) {
+        static std::set<int32_t> seen;
+        if (seen.insert(keycode).second) {
+            std::fprintf(stderr, "[CLEO-INPUT] key '%.*s' android=%d vk=0x%02X down\n",
+                         static_cast<int>(name.size()), name.data(), static_cast<int>(keycode),
+                         static_cast<unsigned>(key->vk));
+        }
     }
     queue(KeyEvent{key, down != 0, repeat != 0});
 }

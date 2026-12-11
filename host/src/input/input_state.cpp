@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
 
 namespace ma::host::input {
 
@@ -63,7 +65,16 @@ void set_key(uint8_t dik, bool down) {
 void set_vk(uint8_t vk, bool down) {
     std::lock_guard lock(state().mutex);
     State& s = state();
+    // CLEO Tahap 1.1 probe: log once per vk the first time it is set down.
+    // Together with the [CLEO-INPUT] probe in ma_host_android_key this
+    // distinguishes "key reached Java/host" from "key delivered to the game
+    // thread and applied to the vk state that opcode 0AB0 reads".
     if (down && !s.vks[vk]) {
+        static std::set<uint8_t> seen;
+        if (seen.insert(vk).second) {
+            std::fprintf(stderr, "[CLEO-INPUT] vk=0x%02X down (set_vk)\n",
+                         static_cast<unsigned>(vk));
+        }
         s.toggles[vk] = !s.toggles[vk];
     }
     s.vks[vk] = down;
