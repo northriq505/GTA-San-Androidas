@@ -48,6 +48,29 @@ void on_fault(int sig, siginfo_t* info, void*) {
                      esp(t->state), eax(t->state), ecx(t->state));
     }
     std::fprintf(stderr, "\n");
+    // TEMP DIAGNOSTIC (model bbox crash at 0x00534120): identify the model
+    // whose CBaseModelInfo has a null bbox pointer (+0x14). 0x534120 reads a
+    // 16-bit model ID from [ecx+0x22] (thiscall), looks up
+    // ms_modelInfoPtrs[model] at 0x00a9b0c8, then dereferences info+0x14.
+    if (auto* t = current_thread()) {
+        uint32_t pc = eip(t->state);
+        if (pc >= 0x00534120 && pc < 0x00534200) {
+            uint32_t this_ptr = ecx(t->state);
+            int32_t model_id = -1;
+            uint32_t info = 0, bbox = 0;
+            if (this_ptr >= 0x02000000 && this_ptr < 0x70000000) {
+                model_id = mem::read<int16_t>(this_ptr + 0x22);
+                if (model_id >= 0 && model_id < 30000) {
+                    info = mem::read<uint32_t>(0x00a9b0c8 + static_cast<uint32_t>(model_id) * 4);
+                    if (info != 0 && info >= 0x00400000 && info < 0x70000000) {
+                        bbox = mem::read<uint32_t>(info + 0x14);
+                    }
+                }
+            }
+            std::fprintf(stderr, "[CRASH] model_diag: this=0x%08x model=%d info=0x%08x bbox=0x%08x\n", this_ptr,
+                         model_id, info, bbox);
+        }
+    }
     print_host_backtrace();
     std::fflush(stderr);
     std::_Exit(128 + sig);
