@@ -191,6 +191,13 @@
   resume: 0x00406681
   notes: "CdStreamThread clears nSectorsToRead and tests bLocked under the same lock, so a waiter is always released"
 
+- addr: 0x01563850
+  kind: func_replace
+  source: silentpatch
+  group: cdstream-race
+  target: sp_cdstream_get_status
+  notes: "CdStreamGetStatus (DRM-moved, 0x4063e0 -> 0x1563850) returns the channel's +0x10 read-result (254) when the stream thread's ReadFile failed, so the game re-requests that read forever (livelock). The hook replicates it but ignores +0x10: 255 while +0x0e!=0, 250 while nSectorsToRead!=0, 0 otherwise. Replaces fix #1b's +0x10 clear in thread_done (reverted); CdStreamSync's return value is preserved. The underlying read failure is logged by the host ReadFile diagnostic."
+
 - addr: 0x00470b03
   kind: mid_hook
   source: silentpatch

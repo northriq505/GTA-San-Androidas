@@ -1,3 +1,4 @@
+#include "img_archive.hpp"
 #include "paths.hpp"
 #include "process.hpp"
 #include "sync.hpp"
@@ -8,10 +9,12 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <ctime>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -51,6 +54,10 @@ struct FileObject final : KObject {
     int fd = -1;
     std::string guest;
     bool overlapped = false;
+    // ModLoader V2: parsed .img archive (nullptr when the file is not a
+    // VER2 archive). Set in create_file; the archive stays alive as long as
+    // any handle to it is open.
+    std::shared_ptr<ImgArchive> img;
     ~FileObject() override {
         if (fd >= 0) {
             ::close(fd);
@@ -80,6 +87,30 @@ uint32_t win_error(int e) {
     }
 }
 
+// TEMP DIAGNOSTIC (cdstream read-failure investigation): the loader's
+// CdStreamGetStatus only returns 0 ("loaded") when the channel's +0x10 field
+// is 0, and the stream thread sets +0x10=254 whenever its ReadFile fails, so
+// a failing read livelocks the loader. Log each distinct failing read once
+// (file, offset, size, reason) so the failing read can be identified.
+void log_read_failure(const std::string& guest, uint32_t handle, uint64_t offset, uint32_t size, const std::string& why) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, uint32_t> seen;
+    static std::atomic<uint32_t> total{0};
+    std::string key = std::format("{}|{}|{}|{}", guest, offset, size, why);
+    std::lock_guard guard(mu);
+    uint32_t n = ++total;
+    auto [it, inserted] = seen.emplace(key, 1);
+    if (!inserted) {
+        ++it->second;
+        if (n % 10000 == 0) {
+            std::fprintf(stderr, "[FILE] ReadFile failures so far: %u (distinct %zu)\n", n, seen.size());
+        }
+        return;
+    }
+    std::fprintf(stderr, "[FILE] ReadFile FAILED #%u: \"%s\" handle=0x%08x off=%llu size=%u why=%s\n", n, guest.c_str(), handle,
+                 static_cast<unsigned long long>(offset), size, why.c_str());
+}
+
 uint64_t filetime_of(const timespec& ts) {
     return (static_cast<uint64_t>(ts.tv_sec) + 11644473600ull) * 10000000ull + static_cast<uint64_t>(ts.tv_nsec) / 100;
 }
@@ -105,6 +136,70 @@ std::string narrow(const std::u16string& w) {
         out += c < 0x100 ? static_cast<char>(c) : '?';
     }
     return out;
+}
+
+// ---- ModLoader V2 (.img entry overrides) ----
+// Lists the files each mod provides for one archive:
+//   modloader/<mod>/<archive>.img/<entry>
+// The list is cached per archive (the mod list is fixed per process, and a
+// scan per archive open would be wasteful: gta3.img has 16,316 entries).
+class ModImgProvider final : public ImgModProvider {
+public:
+    std::vector<ImgModFile> list(const std::string& archive_lower) override {
+        static std::mutex mu;
+        static std::unordered_map<std::string, std::vector<ImgModFile>> cache;
+        std::lock_guard lock(mu);
+        if (auto it = cache.find(archive_lower); it != cache.end()) {
+            return it->second;
+        }
+        std::vector<ImgModFile> out;
+        for (const auto& mod_dir : mod_directories()) {
+            auto folder = resolve_case(mod_dir, archive_lower);
+            std::error_code ec;
+            if (!folder || !std::filesystem::is_directory(*folder, ec)) {
+                continue;
+            }
+            for (std::filesystem::directory_iterator it(*folder, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                std::error_code ec2;
+                if (!it->is_regular_file(ec2)) {
+                    continue;
+                }
+                uint64_t sz = it->file_size(ec2);
+                if (ec2) {
+                    continue;
+                }
+                out.push_back(ImgModFile{mod_dir.filename().string(), it->path().filename().string(),
+                                         it->path(), sz});
+            }
+        }
+        cache.emplace(archive_lower, out);
+        return out;
+    }
+};
+
+// Parse a .img archive once per host path (per process). Returns nullptr
+// for non-VER2 files; the miss is cached too so non-archive .img opens stay
+// cheap.
+std::shared_ptr<ImgArchive> img_archive_for(const std::filesystem::path& host_path,
+                                            const std::string& guest_name) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, std::shared_ptr<ImgArchive>> cache;
+    std::string lower = guest_name;
+    for (char& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    size_t slash = lower.find_last_of('\\');
+    std::string archive_lower = slash == std::string::npos ? lower : lower.substr(slash + 1);
+    std::lock_guard lock(mu);
+    std::string key = host_path.string();
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    static ModImgProvider provider;
+    auto arc = ImgArchive::open(host_path, archive_lower, guest_name, provider);
+    cache.emplace(key, arc);
+    return arc;
 }
 
 uint32_t create_file(const std::string& name, uint32_t access, uint32_t disposition, uint32_t flags) {
@@ -146,6 +241,19 @@ uint32_t create_file(const std::string& name, uint32_t access, uint32_t disposit
     file->fd = fd;
     file->guest = name;
     file->overlapped = flags & kFlagOverlapped;
+    // ModLoader V2: parse .img archives once so entries can be replaced from
+    // modloader/<mod>/<archive>.img/<entry> (see img_archive.hpp).
+    {
+        std::string lower = name;
+        for (char& c : lower) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        size_t slash = lower.find_last_of('\\');
+        std::string base = slash == std::string::npos ? lower : lower.substr(slash + 1);
+        if (base.size() > 4 && base.compare(base.size() - 4, 4, ".img") == 0) {
+            file->img = img_archive_for(*host, name);
+        }
+    }
     uint32_t handle = handle_insert(file);
     // Streaming audio reopens the same file ~60 times/second. Writing a log
     // line each time costs a logcat write on the game thread and floods the
@@ -382,22 +490,39 @@ constexpr ApiDef kFiles[] = {
      [](ApiCall& c) {
          auto file = handle_get<FileObject>(c.arg(0));
          if (!file) {
+             log_read_failure("(invalid handle)", c.arg(0), 0, c.arg(2), "invalid handle");
              set_last_error(kErrorInvalidHandle);
              c.ret(0);
              return;
          }
          uint32_t overlapped = c.arg(4);
          ssize_t n = 0;
+         uint64_t offset = 0;
          if (overlapped != 0) {
-             off_t offset = static_cast<off_t>(mem::read<uint32_t>(overlapped + 8)) |
-                            (static_cast<off_t>(mem::read<uint32_t>(overlapped + 12)) << 32);
-             n = ::pread(file->fd, mem::ptr(c.arg(1)), c.arg(2), offset);
+             offset = static_cast<uint64_t>(mem::read<uint32_t>(overlapped + 8)) |
+                      (static_cast<uint64_t>(mem::read<uint32_t>(overlapped + 12)) << 32);
+             // ModLoader V2: an .img read is served through the archive's
+             // entry map (directory sizes patched, replaced entries from
+             // mod files); non-archives keep the plain pread.
+             n = file->img ? file->img->read(file->fd, offset, mem::ptr(c.arg(1)), c.arg(2))
+                           : ::pread(file->fd, mem::ptr(c.arg(1)), c.arg(2), static_cast<off_t>(offset));
          } else {
-             n = ::read(file->fd, mem::ptr(c.arg(1)), c.arg(2));
+             off_t cur = ::lseek(file->fd, 0, SEEK_CUR);
+             if (cur >= 0) offset = static_cast<uint64_t>(cur);
+             if (file->img) {
+                 n = file->img->read(file->fd, offset, mem::ptr(c.arg(1)), c.arg(2));
+                 if (n > 0) {
+                     ::lseek(file->fd, static_cast<off_t>(offset + static_cast<uint64_t>(n)), SEEK_SET);
+                 }
+             } else {
+                 n = ::read(file->fd, mem::ptr(c.arg(1)), c.arg(2));
+             }
          }
          std::atomic_thread_fence(std::memory_order_seq_cst);
          if (n < 0) {
-             set_last_error(win_error(errno));
+             int saved_errno = errno;
+             log_read_failure(file->guest, c.arg(0), offset, c.arg(2), std::format("read/pread errno={}", saved_errno));
+             set_last_error(win_error(saved_errno));
              c.ret(0);
              return;
          }
@@ -407,6 +532,7 @@ constexpr ApiDef kFiles[] = {
          if (overlapped != 0) {
              complete_overlapped(overlapped, static_cast<uint32_t>(n), n == 0 && c.arg(2) != 0 ? 0xc0000011u : 0);
              if (n == 0 && c.arg(2) != 0) {
+                 log_read_failure(file->guest, c.arg(0), offset, c.arg(2), "EOF (0 bytes at offset)");
                  set_last_error(kErrorHandleEof);
                  c.ret(0);
                  return;
@@ -713,6 +839,11 @@ constexpr ApiDef kFiles[] = {
              set_last_error(win_error(errno));
              c.ret(0);
              return;
+         }
+         // ModLoader V2: patch directory sizes / replaced entries in a
+         // mapped view of an .img archive (same redirect as ReadFile).
+         if (mapping->file->img && n > 0) {
+             mapping->file->img->patch(mem::ptr(view), offset, static_cast<uint32_t>(n));
          }
          if (c.arg(1) & 0x2) {
              std::fprintf(stderr, "[FILE] MapViewOfFile(\"%s\") with write access: writes are not persisted\n",

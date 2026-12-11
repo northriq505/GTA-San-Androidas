@@ -2,11 +2,14 @@
 
 #include "process.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ma::host::win32 {
@@ -60,6 +63,108 @@ std::optional<std::string_view> strip_root(std::string_view path, std::string_vi
     return rest;
 }
 
+// ---- ModLoader v1 (loose-file overrides only) ----
+// Mods live in <app files>/modloader/ (game_dir.parent_path() / "modloader"),
+// NOT inside files/game, so they never pollute the verified game-data tree.
+// Layout mirrors the game tree: modloader/<mod-name>/data/handling.cfg etc.
+// Mod folders are scanned ONCE (sorted alphabetically, case-insensitive);
+// if two mods replace the same file, the alphabetically LATER one wins.
+// New mods / new mod folders require a game restart (the scan + the
+// per-path override cache below are only built once per process).
+// v1 limits (see build-status.md): only regular files are overridden, so
+// directory listings (FindFirstFile) still enumerate files/game only, and
+// files packed inside .img archives (gta3.img etc.) are NOT replaced —
+// that needs the V2 .img-entry redirect. .asi/.dll/.cs are not supported.
+std::string to_forward_slashes(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+    return out;
+}
+
+std::optional<std::filesystem::path> modloader_override(std::string_view relative) {
+    // Cache per relative guest path (hit or miss): the mod list is fixed for
+    // the lifetime of the process (restart required for new mods), so a
+    // cached miss stays correct. This also keeps hot paths cheap — the game
+    // re-opens its audio stream files dozens of times per second.
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::optional<std::filesystem::path>> cache;
+    const std::string key(relative);
+    {
+        std::lock_guard lock(cache_mutex);
+        if (auto it = cache.find(key); it != cache.end()) {
+            return it->second;
+        }
+    }
+    std::optional<std::filesystem::path> found;
+    // Later alphabet wins: scan in reverse sorted order, first hit wins.
+    const auto& dirs = mod_directories();
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
+        auto candidate = resolve_case(*it, relative);
+        std::error_code ec;
+        if (candidate && std::filesystem::is_regular_file(*candidate, ec)) {
+            found = candidate;
+            break;
+        }
+    }
+    {
+        std::lock_guard lock(cache_mutex);
+        cache.emplace(key, found);
+    }
+    if (found) {
+        // Log once per distinct overridden file (never flood the log for
+        // files the game re-opens constantly, e.g. audio streams).
+        static std::mutex log_mutex;
+        static std::unordered_set<std::string> logged;
+        std::lock_guard lock(log_mutex);
+        if (logged.insert(key).second) {
+            std::string mod_rel = to_forward_slashes(found->lexically_relative(modloader_root()).string());
+            std::fprintf(stderr, "[MOD] override \"%s\" -> \"modloader/%s\"\n",
+                         to_forward_slashes(relative).c_str(), mod_rel.c_str());
+        }
+    }
+    return found;
+}
+
+}
+
+std::filesystem::path modloader_root() { return process().game_dir.parent_path() / "modloader"; }
+
+// CLEO scripts live in <app files>/cleo/ (game_dir.parent_path() / "cleo"),
+// beside modloader/ — NOT inside files/game, so they never pollute the
+// verified game-data tree. One .cs file = one script thread; new scripts
+// require a game restart (the scan runs once per process).
+std::filesystem::path cleo_root() { return process().game_dir.parent_path() / "cleo"; }
+
+const std::vector<std::filesystem::path>& mod_directories() {
+    static std::vector<std::filesystem::path> dirs;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(modloader_root(), ec)) {
+            return;
+        }
+        for (std::filesystem::directory_iterator it(modloader_root(), ec), end; !ec && it != end;
+             it.increment(ec)) {
+            if (it->is_directory(ec)) {
+                dirs.push_back(it->path());
+            }
+        }
+        std::sort(dirs.begin(), dirs.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
+            std::string an = a.filename().string();
+            std::string bn = b.filename().string();
+            for (char& c : an) c = lower(c);
+            for (char& c : bn) c = lower(c);
+            if (an != bn) {
+                return an < bn;
+            }
+            return a.filename().string() < b.filename().string();
+        });
+    });
+    return dirs;
 }
 
 std::string normalize_guest_path(std::string_view path, std::string_view cwd) {
@@ -181,6 +286,11 @@ void set_current_directory(std::string guest_path) {
 std::optional<std::filesystem::path> host_path_for(std::string_view guest_path) {
     std::string normalized = normalize_guest_path(guest_path, current_directory());
     if (auto rest = strip_root(normalized, kGuestGameRoot)) {
+        // ModLoader v1: a loose file in files/modloader/<mod>/... wins over
+        // the same path under files/game. Documents paths are untouched.
+        if (auto mod = modloader_override(*rest)) {
+            return mod;
+        }
         return resolve_case(process().game_dir, *rest);
     }
     if (auto rest = strip_root(normalized, kGuestDocuments)) {
