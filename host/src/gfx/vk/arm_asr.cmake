@@ -44,6 +44,9 @@ target_include_directories(ma_arm_asr SYSTEM PRIVATE
   ${_asr}/src/backends/shared/blob_accessors/prebuilt_shaders
   ${_asr}/src/backends/vk)
 set_target_properties(ma_arm_asr PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+# Huge prebuilt-shader blob TU: optimizing it OOMs small build machines.
+set_source_files_properties(${_asr}/src/backends/shared/blob_accessors/ffxm_fsr2_shaderblobs.cpp
+  PROPERTIES COMPILE_OPTIONS -O0)
 # Upstream relies on MSVC's transitive headers (size_t, wcscpy, ...).
 target_compile_options(ma_arm_asr PRIVATE -w "SHELL:-include cstddef" "SHELL:-include cstdlib"
   "SHELL:-include cstring" "SHELL:-include cwchar")
