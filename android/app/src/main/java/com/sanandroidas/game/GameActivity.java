@@ -1,11 +1,15 @@
 package com.sanandroidas.game;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.res.AssetManager;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.util.Log;
 import android.view.InputDevice;
@@ -21,11 +25,13 @@ import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -35,10 +41,14 @@ import java.util.Set;
  * Runs the recompiled game: libma_host.so (sa-host built for Android) plus
  * the user's own libgta_sa_native.so, both packaged in this personal APK.
  *
- * Game data is never packaged: tools/android/import-game.sh streams the
- * user's verified PC 1.0 US folder into files/game. Every precondition that
- * fails is reported on screen and in logcat (tag SanAndroidas, MA_GAME lines)
- * instead of starting a host that cannot run.
+ * Game data is never packaged: since 2026-12-11 it lives in
+ * /storage/emulated/0/Android_unprotected/data/com.sanandroidas.game/game
+ * (file-manager reachable, like the GTA SA Android unprotected layout),
+ * with modloader/ and user/ beside it. That needs All-files access
+ * (MANAGE_EXTERNAL_STORAGE), checked before the game starts. Every
+ * precondition that fails is reported on screen and in logcat
+ * (tag SanAndroidas, MA_GAME lines) instead of starting a host that
+ * cannot run.
  */
 public class GameActivity extends Activity implements SurfaceHolder.Callback, Runnable {
     private static final String TAG = "SanAndroidas";
@@ -144,18 +154,73 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback, Ru
                 problem = "HOST_LOAD_FAILED " + e.getMessage();
             }
         }
+        if (problem == null && !hasAllFilesAccess()) {
+            // Game data lives on shared storage now: without All-files access
+            // every file check would fail and preflight would misleadingly
+            // report GAME_DATA_MISSING. Fail with the real cause instead,
+            // show how to fix it, and open the Settings page for this app.
+            problem = "ALL_FILES_ACCESS_REQUIRED: game data is in "
+                    + gameDir().getParent()
+                    + " — allow All files access: Settings > Apps > GTA San Androidas > "
+                    + "Allow access to manage all files, then relaunch the game.";
+            Log.e(TAG, "MA_GAME status=" + problem);
+            openAllFilesAccessSettings();
+        }
+        if (problem == null && needsMigration()) {
+            // Game data still sits in the private files/game dir, but the
+            // game now reads from Android_unprotected. Copy it in-app: the
+            // app process itself is the only one that can read private files
+            // AND write shared storage (run-as cannot write outside private
+            // dirs at all on this HyperOS build — SELinux runas_app — so no
+            // ADB/run-as copy can do this migration).
+            TextView view = new TextView(this);
+            view.setTextSize(14);
+            view.setText("GTA San Androidas is moving game data to\n"
+                    + "Android_unprotected/data/com.sanandroidas.game/\n"
+                    + "(about 5 GB, please wait — do not close the app).\n"
+                    + "Progress is in logcat (tag SanAndroidas, MIGRATE).");
+            setContentView(view);
+            new Thread(new MigrationRunner(this), "sa-migrate").start();
+            return;
+        }
         if (problem == null) {
             problem = preflight();
         }
         if (problem != null) {
-            Log.e(TAG, "MA_GAME status=" + problem);
-            TextView view = new TextView(this);
-            view.setTextSize(14);
-            view.setText("GTA San Androidas cannot start the game:\n" + problem
-                    + "\n\nSee android/README.md (tools/android/import-game.sh).");
-            setContentView(view);
+            showProblem(problem);
             return;
         }
+        startUiAndGame();
+    }
+
+    void showProblem(String problem) {
+        Log.e(TAG, "MA_GAME status=" + problem);
+        TextView view = new TextView(this);
+        view.setTextSize(14);
+        view.setText("GTA San Androidas cannot start the game:\n" + problem
+                + "\n\nSee android/README.md (tools/android/import-game.sh).");
+        setContentView(view);
+    }
+
+    // True when the external game dir is empty/missing but a complete
+    // private copy still exists to migrate from.
+    private boolean needsMigration() {
+        return !new File(gameDir(), "gta_sa.exe").isFile()
+                && new File(getFilesDir(), "game/gta_sa.exe").isFile();
+    }
+
+    // After a successful in-app migration: run the normal preflight
+    // (native lib + external exe + asset extract) before starting.
+    void continueAfterMigration() {
+        String problem = preflight();
+        if (problem != null) {
+            showProblem(problem);
+            return;
+        }
+        startUiAndGame();
+    }
+
+    void startUiAndGame() {
         WindowMetrics metrics = getWindowManager().getMaximumWindowMetrics();
         nativeSetDisplay(metrics.getBounds().width(), metrics.getBounds().height(),
                 getResources().getDisplayMetrics().density);
@@ -242,7 +307,58 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback, Ru
         fpsHandler.postDelayed(this, 500);
     }
 
-    private File gameDir() { return new File(getFilesDir(), "game"); }
+    // Android_unprotected root: /storage/emulated/0/Android_unprotected/data/com.sanandroidas.game/
+    // gameDir() is game/ under it; the host derives modloader/ and user/
+    // from gameDir()'s parent, so they move with it automatically.
+    // mod-settings.yaml, shadercache, sanandroidas/ manifest stay internal.
+    private static File externalRoot() {
+        return new File(Environment.getExternalStorageDirectory(),
+                "Android_unprotected/data/com.sanandroidas.game");
+    }
+
+    File gameDir() { return new File(externalRoot(), "game"); }
+
+    private static boolean hasAllFilesAccess() {
+        if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
+            return false;
+        }
+        if (!Environment.isExternalStorageManager()) {
+            return false;
+        }
+        // isExternalStorageManager() alone is NOT trustworthy on HyperOS: it
+        // returns true when the AppOps mode is allow even though dumpsys
+        // still says granted=false. Prove it with a real write in THIS
+        // process — ADB/run-as cannot prove it, they run as runas_app and
+        // cannot touch shared storage at all (Permission denied on every
+        // shared path, toggle on or off).
+        File probe = new File(externalRoot(), ".writetest");
+        try {
+            externalRoot().mkdirs();
+            try (FileOutputStream out = new FileOutputStream(probe)) {
+                out.write(1);
+            }
+            return probe.delete();
+        } catch (Exception e) {
+            Log.w(TAG, "MA_GAME all-files write test failed: " + e.getMessage());
+            return false;
+        } finally {
+            probe.delete();
+        }
+    }
+
+    private void openAllFilesAccessSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e1) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (Exception e2) {
+                Log.w(TAG, "MA_GAME cannot open All-files-access settings: " + e2.getMessage());
+            }
+        }
+    }
     private File dataDir() { return new File(getFilesDir(), "sanandroidas"); }
     private File nativeLib() { return new File(getApplicationInfo().nativeLibraryDir, "libgta_sa_native.so"); }
 
@@ -251,7 +367,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback, Ru
             return "GAME_LIB_MISSING (build the APK with MA_ANDROID_GAME_LIB from your own gta_sa.exe)";
         }
         if (!new File(gameDir(), "gta_sa.exe").isFile()) {
-            return "GAME_DATA_MISSING " + gameDir() + " (run tools/android/import-game.sh <your game folder>)";
+            return "GAME_DATA_MISSING " + gameDir() + " (move files/game from the app's private files dir to "
+                    + "Android_unprotected/data/com.sanandroidas.game/game, or run tools/android/import-game.sh <your game folder>)";
         }
         try {
             extractAssets("sanandroidas", dataDir());
@@ -607,5 +724,166 @@ final class ActivityFinisher implements Runnable {
     @Override
     public void run() {
         activity.finish();
+    }
+}
+
+// One-time migration: private files/game (+ files/user, files/modloader
+// when present) -> Android_unprotected/data/com.sanandroidas.game/.
+// Runs on a background thread because it copies ~5 GB. The source is
+// NEVER deleted; on any failure the partial destination is removed so a
+// half-copied game can never pass preflight.
+final class MigrationRunner implements Runnable {
+    private static final String TAG = "SanAndroidas";
+    private static final String[] CRITICAL = {
+        "models/gta3.img", "anim/cuts.img", "audio/streams/co",
+    };
+
+    private final GameActivity activity;
+    private int copiedFiles;
+
+    MigrationRunner(GameActivity activity) {
+        this.activity = activity;
+    }
+
+    @Override
+    public void run() {
+        String error = null;
+        try {
+            File srcGame = new File(activity.getFilesDir(), "game");
+            File dstGame = activity.gameDir();
+            Log.i(TAG, "MIGRATE start src=" + srcGame + " dst=" + dstGame);
+            long[] src = countTree(srcGame);
+            Log.i(TAG, "MIGRATE src files=" + src[0] + " bytes=" + src[1]);
+            copyTree(srcGame, dstGame);
+            copyIfExists(new File(activity.getFilesDir(), "user"),
+                    new File(dstGame.getParentFile(), "user"));
+            copyIfExists(new File(activity.getFilesDir(), "modloader"),
+                    new File(dstGame.getParentFile(), "modloader"));
+            long[] dst = countTree(dstGame);
+            Log.i(TAG, "MIGRATE dst files=" + dst[0] + " bytes=" + dst[1]);
+            if (src[0] != dst[0] || src[1] != dst[1]) {
+                throw new IOException("MIGRATE verify failed: src files=" + src[0]
+                        + " bytes=" + src[1] + " vs dst files=" + dst[0]
+                        + " bytes=" + dst[1]);
+            }
+            for (String rel : CRITICAL) {
+                String a = sha256(new File(srcGame, rel));
+                String b = sha256(new File(dstGame, rel));
+                Log.i(TAG, "MIGRATE sha " + rel + " src=" + a + " dst=" + b);
+                if (!a.equals(b)) {
+                    throw new IOException("MIGRATE sha mismatch: " + rel);
+                }
+            }
+            Log.i(TAG, "MIGRATE_OK files=" + dst[0] + " bytes=" + dst[1]);
+        } catch (Exception e) {
+            error = "MIGRATE_FAILED: " + e.getMessage()
+                    + " (old data in files/game was NOT deleted; retry by relaunching)";
+            Log.e(TAG, "MA_GAME status=" + error);
+            try {
+                deleteTree(activity.gameDir());
+            } catch (Exception ignored) {
+            }
+        }
+        activity.runOnUiThread(new MigrationDone(activity, error));
+    }
+
+    private void copyIfExists(File src, File dst) throws IOException {
+        if (src.isDirectory()) {
+            copyTree(src, dst);
+        }
+    }
+
+    private void copyTree(File src, File dst) throws IOException {
+        if (src.isDirectory()) {
+            if (!dst.mkdirs() && !dst.isDirectory()) {
+                throw new IOException("cannot create dir " + dst);
+            }
+            File[] kids = src.listFiles();
+            if (kids != null) {
+                for (File kid : kids) {
+                    copyTree(kid, new File(dst, kid.getName()));
+                }
+            }
+            return;
+        }
+        try (InputStream in = new FileInputStream(src);
+             OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        copiedFiles++;
+        if (copiedFiles % 200 == 0) {
+            Log.i(TAG, "MIGRATE copied " + copiedFiles + " files so far");
+        }
+    }
+
+    private static long[] countTree(File root) {
+        long[] out = new long[2];
+        countInto(root, out);
+        return out;
+    }
+
+    private static void countInto(File f, long[] out) {
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File kid : kids) {
+                    countInto(kid, out);
+                }
+            }
+            return;
+        }
+        out[0]++;
+        out[1] += f.length();
+    }
+
+    private static String sha256(File f) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
+    }
+
+    private static void deleteTree(File f) {
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File kid : kids) {
+                    deleteTree(kid);
+                }
+            }
+        }
+        f.delete();
+    }
+}
+
+final class MigrationDone implements Runnable {
+    private final GameActivity activity;
+    private final String error;
+
+    MigrationDone(GameActivity activity, String error) {
+        this.activity = activity;
+        this.error = error;
+    }
+
+    @Override
+    public void run() {
+        if (error != null) {
+            activity.showProblem(error);
+            return;
+        }
+        activity.continueAfterMigration();
     }
 }
