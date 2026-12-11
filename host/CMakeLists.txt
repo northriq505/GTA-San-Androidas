@@ -33,6 +33,7 @@ add_library(sa-host-core OBJECT
     src/win32/seh.cpp
     src/win32/paths.cpp
     src/win32/files.cpp
+    src/win32/img_archive.cpp
     src/win32/com.cpp
     src/win32/ddraw.cpp
     src/win32/dsound.cpp
@@ -48,6 +49,7 @@ add_library(sa-host-core OBJECT
     src/jobs/texture_jobs.cpp
     src/jobs/async_texture.cpp
     src/native/natives.cpp
+    src/native/cleo.cpp
     src/native/project2dfx.cpp
     src/native/project2dfx_traffic.cpp
     src/native/graphics.cpp
