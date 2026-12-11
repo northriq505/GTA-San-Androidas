@@ -56,6 +56,9 @@ port, `libGTASA.so` v2.10), and it does not use, need or contain anything from i
   of hooks, byte pokes and function replacements. Nothing edits your executable.
 
 ### Built-in classic PC mods
+- **ModLoader and CLEO** (this fork, branch `feature/modloader-cleo`): a native
+  ModLoader for loose files and `.img` archive entries, plus a native CLEO
+  runtime for `.cs` scripts. See [MODLOADER-CLEO.md](MODLOADER-CLEO.md).
 - **SilentPatch** (CookiePLMonster): hundreds of bug fixes, including a frame limiter and the
   high-frame-rate fixes for physics, wheels and swimming.
 - **Widescreen Fix** (ThirteenAG): correct aspect ratio for the world, HUD, radar and menus on
